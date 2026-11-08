@@ -5494,3 +5494,221 @@ UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_proto_mock_rcx_speed_change_stats, rcx,
 #endif // ENABLE_STATS
 
 #endif // HAVE_DECL_IBV_EVENT_DEVICE_SPEED_CHANGE
+
+/*
+ * Atomic operations with a remote key which was unpacked before the endpoint
+ * was reconfigured. A failover endpoint does them in software, otherwise they
+ * are done by the device.
+ */
+class test_ucp_proto_mock_rcx_amo_reconfig : public test_ucp_proto_mock {
+public:
+    test_ucp_proto_mock_rcx_amo_reconfig()
+    {
+        mock_transport("rc_mlx5");
+    }
+
+    static void get_test_variants(std::vector<ucp_test_variant> &variants)
+    {
+        const uint64_t features = UCP_FEATURE_AM | UCP_FEATURE_RMA |
+                                  UCP_FEATURE_AMO32 | UCP_FEATURE_AMO64;
+
+        add_variant_with_value(variants, features, 0, "");
+        add_variant_with_value(variants, features, VARIANT_FAILOVER,
+                               "failover");
+    }
+
+    virtual void init() override
+    {
+        if (is_failover()) {
+            /* Fail a lane over by software PSN recovery, not by tokens */
+            modify_config("FAILOVER_MODE", "sw");
+            /* The peer does not accept software atomics when it selects
+             * device atomics */
+            modify_config("ATOMIC_MODE", "cpu");
+        }
+
+        add_rma_mock_iface("mock_0:1", 28e9, 600e-9);
+        add_rma_mock_iface("mock_1:1", 24e9, 500e-9);
+        test_ucp_proto_mock::init();
+    }
+
+    virtual ucp_ep_params_t get_ep_params() override
+    {
+        ucp_ep_params_t params = test_ucp_proto_mock::get_ep_params();
+
+        if (is_failover()) {
+            params.field_mask     |= UCP_EP_PARAM_FIELD_ERR_HANDLING_MODE |
+                                     UCP_EP_PARAM_FIELD_ERR_HANDLER;
+            params.err_mode        = UCP_ERR_HANDLING_MODE_FAILOVER;
+            params.err_handler.cb  = err_cb;
+            params.err_handler.arg = nullptr;
+        }
+
+        return params;
+    }
+
+protected:
+    bool is_failover() const
+    {
+        return get_variant_value() == VARIANT_FAILOVER;
+    }
+
+    /* Run atomic operations with a remote key, call @a reconfig, and run them
+     * again with the same remote key */
+    void test_reconfig(const std::function<void()> &reconfig)
+    {
+        uint64_t remote   = 0;
+        auto memh         = mem_map(receiver(), &remote, sizeof(remote));
+        auto rkey_packed  = rkey_pack(receiver(), memh);
+        auto rkey         = rkey_unpack(sender().ep(), rkey_packed);
+        auto ep_cfg_index = ep_config_index(sender());
+        uint64_t reply;
+
+        amo(UCP_ATOMIC_OP_ADD, 1, nullptr, remote, rkey);
+        EXPECT_EQ(1u, remote);
+
+        reconfig();
+        ASSERT_NE(ep_cfg_index, ep_config_index(sender()));
+
+        /* Atomic post uses the protocol which it selected before, fetch and
+         * compare-and-swap select their protocols now */
+        amo(UCP_ATOMIC_OP_ADD, 2, nullptr, remote, rkey);
+        EXPECT_EQ(3u, remote);
+
+        amo(UCP_ATOMIC_OP_ADD, 4, &reply, remote, rkey);
+        EXPECT_EQ(3u, reply);
+        EXPECT_EQ(7u, remote);
+
+        reply = 8;
+        amo(UCP_ATOMIC_OP_CSWAP, 7, &reply, remote, rkey);
+        EXPECT_EQ(7u, reply);
+        EXPECT_EQ(8u, remote);
+
+        EXPECT_EQ(ep_config_index(sender()),
+                  ucp_rkey_config(sender().worker(), rkey)->key.ep_cfg_index);
+    }
+
+#if HAVE_DECL_IBV_EVENT_DEVICE_SPEED_CHANGE
+    /* Halve the port speed of a device, and let a put to @a rbuf with @a rkey,
+     * which was unpacked before, reconfigure the endpoint */
+    void change_port_speed(mem_buffer &rbuf, ucp_rkey_h rkey)
+    {
+        mem_buffer lbuf(rbuf.size(), UCS_MEMORY_TYPE_HOST);
+        ucp_request_param_t param;
+
+        m_port_speed["mock_0:1"] = 14e9;
+        ib_event(IBV_EVENT_DEVICE_SPEED_CHANGE, 0);
+        while (progress());
+
+        param.op_attr_mask = 0;
+        ASSERT_UCS_OK(request_wait(
+                ucp_put_nbx(sender().ep(), lbuf.ptr(), lbuf.size(),
+                            (uint64_t)rbuf.ptr(), rkey, &param)));
+    }
+#endif
+
+    /* Move an RMA lane other than the AM lane to the error state, and wait
+     * until the endpoint fails it over */
+    void fail_rma_lane()
+    {
+        const uct_ep_invalidate_params_t params = {};
+        ucp_ep_h ep                             = sender().ep();
+        const ucp_ep_config_key_t *key          = &ucp_ep_config(ep)->key;
+        ucp_lane_index_t lane                   = UCP_NULL_LANE;
+        const ucp_lane_index_t *rma_lane;
+
+        ucs_carray_for_each(rma_lane, key->rma_bw_lanes, UCP_MAX_LANES) {
+            if ((*rma_lane != UCP_NULL_LANE) && (*rma_lane != key->am_lane)) {
+                lane = *rma_lane;
+                break;
+            }
+        }
+
+        ASSERT_NE(UCP_NULL_LANE, lane);
+        ASSERT_UCS_OK(uct_ep_invalidate(ucp_ep_get_lane(ep, lane), &params));
+        wait_for_cond([ep, lane]() { return is_lane_failed(ep, lane); },
+                      [this]() { progress(); });
+        ASSERT_TRUE(is_lane_failed(ep, lane));
+    }
+
+private:
+    enum {
+        VARIANT_FAILOVER = 1
+    };
+
+    void add_rma_mock_iface(const std::string &dev_name, double bandwidth,
+                            double latency)
+    {
+        m_port_speed[dev_name] = bandwidth;
+        add_mock_iface(
+                dev_name,
+                [bandwidth, latency](uct_iface_attr_t &iface_attr) {
+                    iface_attr.bandwidth.shared = bandwidth;
+                    iface_attr.latency.c        = latency;
+                    iface_attr.latency.m        = 1e-9;
+                },
+                [this, dev_name](uct_perf_attr_t &perf_attr) {
+                    perf_attr.bandwidth.shared = m_port_speed[dev_name];
+                    perf_attr.path_bandwidth   = perf_attr.bandwidth;
+                });
+    }
+
+    /* Run an atomic operation on @a remote and wait until it is done */
+    void amo(ucp_atomic_op_t opcode, uint64_t value, uint64_t *reply,
+             const uint64_t &remote, ucp_rkey_h rkey)
+    {
+        ucp_request_param_t param;
+        ucs_status_ptr_t sptr;
+
+        param.op_attr_mask = UCP_OP_ATTR_FIELD_DATATYPE;
+        param.datatype     = ucp_dt_make_contig(sizeof(value));
+        if (reply != nullptr) {
+            param.op_attr_mask |= UCP_OP_ATTR_FIELD_REPLY_BUFFER;
+            param.reply_buffer  = reply;
+        }
+
+        sptr = ucp_atomic_op_nbx(sender().ep(), opcode, &value, 1,
+                                 (uintptr_t)&remote, rkey, &param);
+        ASSERT_UCS_OK(request_wait(sptr));
+        flush_ep(sender());
+    }
+
+    static bool is_lane_failed(ucp_ep_h ep, ucp_lane_index_t lane)
+    {
+        return (ucp_ep_get_failed_lanes(ep) & UCS_BIT(lane)) != 0;
+    }
+
+    static void err_cb(void *arg, ucp_ep_h ep, ucs_status_t status)
+    {
+        ADD_FAILURE() << "endpoint " << ep << " failed: "
+                      << ucs_status_string(status);
+    }
+
+    std::map<std::string, double> m_port_speed;
+};
+
+#if HAVE_DECL_IBV_EVENT_DEVICE_SPEED_CHANGE
+UCS_TEST_P(test_ucp_proto_mock_rcx_amo_reconfig, amo_after_speed_change,
+           "IB_NUM_PATHS?=1", "MAX_RMA_RAILS=2")
+{
+    mem_buffer rbuf(64 * UCS_KBYTE, UCS_MEMORY_TYPE_HOST);
+    auto memh        = mem_map(receiver(), rbuf);
+    auto rkey_packed = rkey_pack(receiver(), memh);
+    auto rkey        = rkey_unpack(sender().ep(), rkey_packed);
+
+    test_reconfig([&]() { change_port_speed(rbuf, rkey); });
+}
+#endif
+
+UCS_TEST_P(test_ucp_proto_mock_rcx_amo_reconfig, amo_after_failover,
+           "IB_NUM_PATHS?=1", "MAX_RMA_RAILS=2")
+{
+    if (!is_failover()) {
+        UCS_TEST_SKIP_R("not a failover endpoint");
+    }
+
+    test_reconfig([this]() { fail_rma_lane(); });
+}
+
+UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_proto_mock_rcx_amo_reconfig, rcx,
+                              "rc_x")
