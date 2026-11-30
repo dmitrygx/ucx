@@ -220,13 +220,11 @@ UCS_PROFILE_FUNC(ucs_status_ptr_t, ucp_atomic_op_nbx,
             op_id    = (opcode == UCP_ATOMIC_OP_CSWAP) ? UCP_OP_ID_AMO_CSWAP :
                                                          UCP_OP_ID_AMO_FETCH;
             status_p = ucp_proto_request_send_op_reply(
-                    ep, &ucp_rkey_config(worker, rkey)->proto_select,
-                    rkey->cfg_index, req, ucp_ep_rma_get_fence_flag(ep), op_id,
+                    ep, rkey, req, ucp_ep_rma_get_fence_flag(ep), op_id,
                     buffer, 1, param->datatype, op_size, param);
         } else {
-            status_p = ucp_proto_request_send_op(
-                    ep, &ucp_rkey_config(worker, rkey)->proto_select,
-                    rkey->cfg_index, req, ucp_ep_rma_get_fence_flag(ep),
+            status_p = ucp_proto_request_send_op_rma(
+                    ep, rkey, req, ucp_ep_rma_get_fence_flag(ep),
                     UCP_OP_ID_AMO_POST, buffer, 1, param->datatype, op_size,
                     param, 0, 0);
         }

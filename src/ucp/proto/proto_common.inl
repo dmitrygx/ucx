@@ -334,6 +334,34 @@ ucp_proto_request_send_op(ucp_ep_h ep, ucp_proto_select_t *proto_select,
 }
 
 
+/*
+ * Get the protocol selection of @a rkey for the current configuration of
+ * @a ep. If the endpoint was reconfigured after the configuration of @a rkey
+ * was resolved, update the configuration of @a rkey first.
+ */
+static UCS_F_ALWAYS_INLINE ucs_status_t
+ucp_proto_rkey_proto_select(ucp_ep_h ep, ucp_rkey_h rkey,
+                            ucp_proto_select_t **proto_select_p)
+{
+    ucp_worker_h worker            = ep->worker;
+    ucp_rkey_config_t *rkey_config = ucp_rkey_config(worker, rkey);
+    ucs_status_t status;
+
+    if (ucs_unlikely((rkey_config->proto_select.worker_epoch !=
+                      worker->epoch) ||
+                     (rkey_config->key.ep_cfg_index != ep->cfg_index))) {
+        status = ucp_ep_update_rkey_config(ep, rkey);
+        if (status != UCS_OK) {
+            return status;
+        }
+
+        rkey_config = ucp_rkey_config(worker, rkey);
+    }
+
+    *proto_select_p = &rkey_config->proto_select;
+    return UCS_OK;
+}
+
 static UCS_F_ALWAYS_INLINE ucs_status_ptr_t
 ucp_proto_request_send_op_rma(ucp_ep_h ep, ucp_rkey_h rkey, ucp_request_t *req,
                               uint32_t req_flags, ucp_operation_id_t op_id,
@@ -342,23 +370,13 @@ ucp_proto_request_send_op_rma(ucp_ep_h ep, ucp_rkey_h rkey, ucp_request_t *req,
                               const ucp_request_param_t *param,
                               size_t header_length, uint8_t op_flags)
 {
-    ucp_worker_h worker = ep->worker;
-    ucp_rkey_config_t *rkey_config;
     ucp_proto_select_t *proto_select;
     ucs_status_t status;
 
-    rkey_config  = ucp_rkey_config(worker, rkey);
-    proto_select = &rkey_config->proto_select;
-    
-    if (ucs_unlikely((proto_select->worker_epoch != worker->epoch) ||
-                     (rkey_config->key.ep_cfg_index != ep->cfg_index))) {
-        status = ucp_ep_update_rkey_config(ep, rkey);
-        if (status != UCS_OK) {
-            ucp_request_put_param(param, req);
-            return UCS_STATUS_PTR(status);
-        }
-
-        proto_select = &ucp_rkey_config(worker, rkey)->proto_select;
+    status = ucp_proto_rkey_proto_select(ep, rkey, &proto_select);
+    if (status != UCS_OK) {
+        ucp_request_put_param(param, req);
+        return UCS_STATUS_PTR(status);
     }
 
     return ucp_proto_request_send_op(ep, proto_select, rkey->cfg_index, req,
@@ -368,18 +386,24 @@ ucp_proto_request_send_op_rma(ucp_ep_h ep, ucp_rkey_h rkey, ucp_request_t *req,
 }
 
 static UCS_F_ALWAYS_INLINE ucs_status_ptr_t ucp_proto_request_send_op_reply(
-        ucp_ep_h ep, ucp_proto_select_t *proto_select,
-        ucp_worker_cfg_index_t rkey_cfg_index, ucp_request_t *req,
-        uint32_t req_flags, ucp_operation_id_t op_id, const void *buffer,
-        size_t count, ucp_datatype_t datatype, size_t contig_length,
+        ucp_ep_h ep, ucp_rkey_h rkey, ucp_request_t *req, uint32_t req_flags,
+        ucp_operation_id_t op_id, const void *buffer, size_t count,
+        ucp_datatype_t datatype, size_t contig_length,
         const ucp_request_param_t *param)
 {
     ucp_worker_h worker   = ep->worker;
     ucp_context_h context = worker->context;
     ucp_proto_select_param_t sel_param;
     ucp_memory_info_t reply_mem_info;
+    ucp_proto_select_t *proto_select;
     ucs_status_t status;
     uint8_t sg_count;
+
+    status = ucp_proto_rkey_proto_select(ep, rkey, &proto_select);
+    if (status != UCS_OK) {
+        ucp_request_put_param(param, req);
+        return UCS_STATUS_PTR(status);
+    }
 
     ucp_proto_request_send_init(req, ep, req_flags);
 
@@ -400,7 +424,7 @@ static UCS_F_ALWAYS_INLINE ucs_status_ptr_t ucp_proto_request_send_op_reply(
                                       sg_count, &reply_mem_info);
 
     return ucp_proto_request_send_op_common(worker, ep, proto_select,
-                                            rkey_cfg_index, req, param,
+                                            rkey->cfg_index, req, param,
                                             &sel_param,
                                             req->send.state.dt_iter.length);
 }
